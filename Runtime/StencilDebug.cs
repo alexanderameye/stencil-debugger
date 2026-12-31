@@ -1,11 +1,13 @@
-using System;
+#if !UNITY_6000_3_OR_NEWER || (URP_COMPATIBILITY_MODE && !UNITY_6000_4_OR_NEWER)
+#define STENCIL_DEBUG_COMPATIBILITY
+#endif
+
 using UnityEngine;
 using UnityEngine.Rendering;
 #if UNITY_6000_0_OR_NEWER
 using UnityEngine.Rendering.RenderGraphModule;
 #endif
 using UnityEngine.Rendering.Universal;
-using UnityEngine.Experimental.Rendering;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
@@ -26,30 +28,28 @@ namespace StencilDebugger
             private ComputeShader debug;
             private int debugKernel;
             private float scale, margin;
-            private readonly ProfilingSampler debugSampler = new(nameof(StencilDebugPass));
 
             private static int DivRoundUp(int x, int y) => (x + y - 1) / y;
 
-            public void Setup(ComputeShader debugShader, float debugScale, float debugMargin)
+            public void Setup(ComputeShader debugShader, DebugStyle style, float debugScale, float debugMargin)
             {
                 debug = debugShader;
                 scale = debugScale;
                 margin = debugMargin;
 
-                debugKernel = debug.FindKernel("StencilDebug");
+                debugKernel = debug.FindKernel(style == DebugStyle.Classic ? "StencilDebugClassic" : "StencilDebug");
             }
-            
+
 #if UNITY_6000_0_OR_NEWER
             private class PassData
             {
-
             }
 
             public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
             {
                 var resourceData = frameData.Get<UniversalResourceData>();
                 var cameraData = frameData.Get<UniversalCameraData>();
-                
+
                 TextureHandle colorHandle;
                 TextureHandle stencilHandle;
                 TextureHandle debugHandle;
@@ -91,9 +91,14 @@ namespace StencilDebugger
                     });
                 }
 
+                // 2. Compose.
+                // -> Compose stencil texture with scene.
                 resourceData.cameraColor = debugHandle;
             }
 #endif
+
+#if STENCIL_DEBUG_COMPATIBILITY
+            private readonly ProfilingSampler debugSampler = new(nameof(StencilDebugPass));
             private RTHandle cameraDepthRTHandle;
             private RTHandle debugRTHandle;
 
@@ -105,7 +110,11 @@ namespace StencilDebugger
                 desc.depthStencilFormat = GraphicsFormat.None;
                 desc.enableRandomWrite = true;
 
-                RenderingUtils.ReAllocateHandleIfNeeded(ref debugRTHandle, desc);
+#if UNITY_6000_0_OR_NEWER
+                RenderingUtils.ReAllocateHandleIfNeeded(ref debugRTHandle, desc, name: "_StencilDebug");
+#else
+                RenderingUtils.ReAllocateIfNeeded(ref debugRTHandle, desc, name: "_StencilDebug");
+#endif
             }
 
             public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
@@ -116,33 +125,26 @@ namespace StencilDebugger
                 {
                     context.ExecuteCommandBuffer(cmd);
                     cmd.Clear();
-                
+
                     var colorHandle = renderingData.cameraData.renderer.cameraColorTargetHandle;
-                    var stencilHandle = cameraDepthRTHandle;
-                    var debugHandle = debugRTHandle;
+                    var desc = renderingData.cameraData.cameraTargetDescriptor;
 
                     cmd.SetComputeFloatParam(debug, ShaderPropertyId.Scale, scale);
                     cmd.SetComputeFloatParam(debug, ShaderPropertyId.Margin, margin);
 
                     cmd.SetComputeTextureParam(debug, debugKernel, Buffer.CameraColor, colorHandle, 0);
-                    cmd.SetComputeTextureParam(debug, debugKernel, Buffer.Stencil, stencilHandle, 0, RenderTextureSubElement.Stencil);
-                    cmd.SetComputeTextureParam(debug, debugKernel, Buffer.StencilDebug, debugHandle);
+                    cmd.SetComputeTextureParam(debug, debugKernel, Buffer.Stencil, cameraDepthRTHandle, 0, RenderTextureSubElement.Stencil);
+                    cmd.SetComputeTextureParam(debug, debugKernel, Buffer.StencilDebug, debugRTHandle);
 
-                    cmd.DispatchCompute(debug, debugKernel, DivRoundUp(renderingData.cameraData.cameraTargetDescriptor.width, 8), DivRoundUp(renderingData.cameraData.cameraTargetDescriptor.height, 8), 1);
+                    cmd.DispatchCompute(debug, debugKernel, DivRoundUp(desc.width, 8), DivRoundUp(desc.height, 8), 1);
 
-                    Blitter.BlitTexture(cmd, debugHandle, new Vector4(1, 1, 0, 0), 0, false);
+                    Blitter.BlitTexture(cmd, debugRTHandle, new Vector4(1, 1, 0, 0), 0, false);
                 }
-                
+
                 context.ExecuteCommandBuffer(cmd);
                 CommandBufferPool.Release(cmd);
             }
-            #pragma warning restore 618, 672
-            
-            public void SetTarget(RTHandle depth)
-            {
-                cameraDepthRTHandle = depth;
-            }
-            
+
             public override void OnCameraCleanup(CommandBuffer cmd)
             {
                 if (cmd == null)
@@ -152,10 +154,19 @@ namespace StencilDebugger
 
                 cameraDepthRTHandle = null;
             }
+            #pragma warning restore 618, 672
+
+            public void SetTarget(RTHandle depth)
+            {
+                cameraDepthRTHandle = depth;
+            }
+#endif
 
             public void Dispose()
             {
+#if STENCIL_DEBUG_COMPATIBILITY
                 debugRTHandle?.Release();
+#endif
             }
         }
 
@@ -164,6 +175,7 @@ namespace StencilDebugger
         [SerializeField] private bool showInSceneView = true;
         [SerializeField] [Range(0.0f, 100.0f)] private float scale = 40.0f;
         [SerializeField] [Range(0.0f, 1.0f)] private float margin = 0.2f;
+        [SerializeField] private DebugStyle style = DebugStyle.Outlined;
         private StencilDebugPass stencilDebugPass;
 
         /// <summary>
@@ -190,15 +202,16 @@ namespace StencilDebugger
         public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
         {
             // Don't render for some views.
-            if (renderingData.cameraData.cameraType == CameraType.Preview
-                || renderingData.cameraData.cameraType == CameraType.Reflection
-                || renderingData.cameraData.cameraType == CameraType.SceneView && !showInSceneView
-#if UNITY_6000_0_OR_NEWER
-                || UniversalRenderer.IsOffscreenDepthTexture(ref renderingData.cameraData))
-#else
-                )
-#endif
+            var cameraType = renderingData.cameraData.cameraType;
+            if (cameraType == CameraType.Preview
+                || cameraType == CameraType.Reflection
+                || cameraType == CameraType.SceneView && !showInSceneView)
                 return;
+
+#if UNITY_6000_0_OR_NEWER
+            if (UniversalRenderer.IsOffscreenDepthTexture(ref renderingData.cameraData))
+                return;
+#endif
 
             if (shader == null)
             {
@@ -206,24 +219,25 @@ namespace StencilDebugger
                 return;
             }
 
-            stencilDebugPass.Setup(shader, scale, margin);
+            stencilDebugPass.Setup(shader, style, scale, margin);
             stencilDebugPass.renderPassEvent = injectionPoint;
             renderer.EnqueuePass(stencilDebugPass);
         }
-        
+
+#if STENCIL_DEBUG_COMPATIBILITY
         #pragma warning disable 618, 672
         public override void SetupRenderPasses(ScriptableRenderer renderer, in RenderingData renderingData)
         {
-            stencilDebugPass.ConfigureInput(ScriptableRenderPassInput.Color);
             stencilDebugPass.ConfigureInput(ScriptableRenderPassInput.Depth);
             stencilDebugPass.SetTarget(renderer.cameraDepthTargetHandle);
         }
         #pragma warning restore 618, 672
+#endif
 
         /// <summary>
         /// Clean up resources allocated to the Scriptable Renderer Feature such as materials.
         /// </summary>
-        override protected void Dispose(bool disposing)
+        protected override void Dispose(bool disposing)
         {
             stencilDebugPass?.Dispose();
             stencilDebugPass = null;

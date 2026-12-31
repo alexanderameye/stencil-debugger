@@ -25,4 +25,10 @@ namespace StencilDebugger
         public const string Stencil = "_StencilTexture";
         public const string CameraColor = "_CameraColorTexture";
     }
+    
+    public enum DebugStyle
+    {
+        Classic,
+        Outlined
+    }
 }

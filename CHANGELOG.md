@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- Headers should be listed in this order: Added, Changed, Deprecated, Removed, Fixed, Security -->
 
+## [1.2.0] - 2026-12-31
+
+### Added
+
+- Added a secondary digit rendering debug style to choose from
+
+### Changed
+
+- Optimized stencil debug pass (https://github.com/alexanderameye/stencil-debugger/pull/3)
+
+### Fixed
+
+- Fixed warning X4000: use of potentially uninitialized variable
+
 ## [1.1.0] - 2025-02-21
 
 ### Added

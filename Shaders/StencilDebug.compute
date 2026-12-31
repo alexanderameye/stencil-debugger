@@ -1,4 +1,5 @@
 #pragma kernel StencilDebug
+#pragma kernel StencilDebugClassic
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 
@@ -9,20 +10,9 @@ RWTexture2D<float4> _StencilDebugTexture;
 float _Scale;
 float _Margin;
 
-static float4 digit_colors[10] = {
-    float4(0.1, 0.1, 0.1, 0.3),
-    float4(0.4, 0.7, 0.4, 1.0),
-    float4(0.4, 0.4, 0.7, 1.0),
-    float4(0.9, 0.9, 0.5, 1.0),
-    float4(0.8, 0.5, 0.8, 0.8),
-    float4(0.5, 0.8, 0.8, 0.8),
-    float4(0.9, 0.6, 0.4, 0.8),
-    float4(0.6, 0.4, 0.6, 0.8),
-    float4(0.7, 0.4, 0.4, 0.6),
-    float4(0.9, 0.9, 0.9, 0.8)
-};
-
-static uint bits[5] = {
+// 3x5 digit bitmaps by Freya Holmér:
+// https://gist.github.com/FreyaHolmer/71717be9f3030c1b0990d3ed1ae833e3
+static const uint bits[5] = {
     3959160828,
     2828738996,
     2881485308,
@@ -30,58 +20,131 @@ static uint bits[5] = {
     3958634981
 };
 
-// The draw_digit method implementation was written by Freya Holmér.
-// See the code in its original context here:
-// https://gist.github.com/FreyaHolmer/71717be9f3030c1b0990d3ed1ae833e3
-float draw_digit(int2 px, const int digit)
+uint load_stencil(int2 p)
 {
-    if (px.x < 0 || px.x > 2 || px.y < 0 || px.y > 4) {
-        return 0;
+    return GetStencilValue(LOAD_TEXTURE2D_X(_StencilTexture, p));
+}
+
+// A distinct hue per value, using golden ratio spacing.
+float3 value_color(uint value)
+{
+    float hue = frac(value * 0.618034);
+    float3 rgb = saturate(abs(frac(hue + float3(0.0, 2.0, 1.0) / 3.0) * 6.0 - 3.0) - 1.0);
+    return lerp(1.0, rgb, 0.75);
+}
+
+// Returns 1 if pixel p is part of the number. Digits are 3x5 with a 1 pixel gap.
+float number_mask(uint2 p, uint value, uint digit_count)
+{
+    float result = 0.0;
+    uint column = p.x % 4;
+
+    if (p.x < digit_count * 4 - 1 && p.y < 5 && column < 3)
+    {
+        uint place = digit_count - 1 - p.x / 4;
+        uint divisor = place == 2 ? 100 : (place == 1 ? 10 : 1);
+        uint digit = value / divisor % 10;
+        result = (bits[4 - p.y] >> (31 - (3 * digit + column))) & 1;
     }
 
-    const int id = digit == -1 ? 18 : 31 - (3 * digit + px.x);
-    return (bits[4 - px.y] & 1 << id) != 0;
+    return result;
+}
+
+// Sizes a label cell to its digits, with the same padding on both axes.
+void label_layout(uint digit_count, out int2 cell_size, out uint font_px)
+{
+    float cell_height = max(8.0, round(1024.0 / max(_Scale, 1.0)));
+    font_px = uint(max(1.0, cell_height * (1.0 - _Margin) / 5.0));
+    int padding = max(int(cell_height) - int(font_px) * 5, int(font_px));
+    cell_size = int2(digit_count * 4 - 1, 5) * int(font_px) + padding;
+}
+
+// Returns 1 if this pixel within a cell is part of the centered label.
+float label_mask(int2 local, uint value, uint digit_count, int2 cell_size, uint font_px)
+{
+    int2 text_size = int2(digit_count * 4 - 1, 5) * int(font_px);
+    int2 p = local - ((cell_size - text_size) >> 1);
+
+    return any(p < 0) ? 0.0 : number_mask(uint2(p) / font_px, value, digit_count);
 }
 
 [numthreads(8, 8, 1)]
 void StencilDebug(uint3 id : SV_DispatchThreadID)
 {
-    float4 cameraColor = LOAD_TEXTURE2D_X(_CameraColorTexture, id.xy);
-    uint stencilValue = GetStencilValue(LOAD_TEXTURE2D_X(_StencilTexture, id.xy));
-    float2 texcoord = float2(id.x, id.y) / _ScreenParams.xy;
+    uint width, height;
+    _StencilDebugTexture.GetDimensions(width, height);
+    int2 size = int2(width, height);
+    int2 p = int2(id.xy);
 
-    _StencilDebugTexture[id.xy] = cameraColor;
-
-    float aspect_ratio = _ScreenParams.y / _ScreenParams.x;
-
-    float scale = _Scale * _ScreenParams.x / 1024.0;
-    float margin = _Margin * (1.0 - scale * 0.5) * 0.02f;
-    float width = 2.0;
-    float height = 1.0;
-
-    float2 scaled_texcoord = texcoord.xy * scale;
-    scaled_texcoord.x /= width;
-    scaled_texcoord.y *= aspect_ratio / height;
-    scaled_texcoord = frac(scaled_texcoord);
-
-    float2 grid_pos = float2(scaled_texcoord.x * (1.0 - margin * 2.0 / width), scaled_texcoord.y * (1.0 - margin * 2.0 / height));
-
-    if (grid_pos.x < 0.0 || grid_pos.x > 1.0 || grid_pos.y < 0.0 || grid_pos.y > 1.0) {
+    // The dispatch is rounded up to multiples of 8.
+    if (any(p >= size)) {
         return;
     }
-    
-    int2 px = int2(floor(grid_pos.x * (3 * 3 + 2)), floor(grid_pos.y * 5));
 
-    float digit = 0;
-    digit += draw_digit(px, (stencilValue / 100) % 10); // 100
-    px.x -= 4;
-    digit += draw_digit(px, (stencilValue / 10) % 10); // 10
-    px.x -= 4;
-    digit += draw_digit(px, (stencilValue / 1) % 10); // 1
-    
-    float4 color = digit_colors[stencilValue % 10];
-    
-    float alpha = digit * color.a;
+    float4 camera_color = LOAD_TEXTURE2D_X(_CameraColorTexture, p);
+    uint value = load_stencil(p);
+    float3 tint = value_color(value);
 
-    _StencilDebugTexture[id.xy] = float4(lerp(cameraColor.rgb, color.rgb, alpha), cameraColor.a);
+    float3 color = value == 0
+        ? camera_color.rgb * 0.6
+        : lerp(camera_color.rgb, tint, 0.45);
+
+    uint digit_count = value >= 100 ? 3 : (value >= 10 ? 2 : 1);
+    int2 cell_size;
+    uint font_px;
+    label_layout(digit_count, cell_size, font_px);
+
+    int2 local = int2(id.xy % uint2(cell_size));
+    int2 center = min(p - local + (cell_size >> 1), size - 1);
+
+    // Only draw the label on the region it belongs to.
+    if (value != 0 && load_stencil(center) == value)
+    {
+        int halo_px = int(max(1u, font_px / 3u));
+
+        float halo = 0.0;
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                halo = max(halo, label_mask(local + int2(x, y) * halo_px, value, digit_count, cell_size, font_px));
+            }
+        }
+
+        color = lerp(color, 0.02, halo * 0.9);
+        color = lerp(color, 1.0, label_mask(local, value, digit_count, cell_size, font_px));
+    }
+
+    // Outline where the stencil value changes.
+    int thickness = int(max(1u, height / 720u));
+    bool edge =
+        load_stencil(min(p + int2(thickness, 0), size - 1)) != value ||
+        load_stencil(min(p + int2(0, thickness), size - 1)) != value ||
+        load_stencil(max(p - int2(thickness, 0), 0)) != value ||
+        load_stencil(max(p - int2(0, thickness), 0)) != value;
+
+    if (edge && value != 0) {
+        color = tint;
+    }
+
+    _StencilDebugTexture[p] = float4(color, camera_color.a);
+}
+
+[numthreads(8, 8, 1)]
+void StencilDebugClassic(uint3 id : SV_DispatchThreadID)
+{
+    float4 camera_color = LOAD_TEXTURE2D_X(_CameraColorTexture, id.xy);
+    uint value = load_stencil(id.xy);
+
+    // Always three digits, including leading zeros.
+    int2 cell_size;
+    uint font_px;
+    label_layout(3, cell_size, font_px);
+
+    int2 local = int2(id.xy % uint2(cell_size));
+    float digit = label_mask(local, value, 3, cell_size, font_px);
+    float alpha = value == 0 ? 0.3 : 1.0;
+
+    float3 color = lerp(camera_color.rgb, value_color(value), digit * alpha);
+    _StencilDebugTexture[id.xy] = float4(color, camera_color.a);
 }
